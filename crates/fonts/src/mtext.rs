@@ -166,6 +166,8 @@ struct Fmt {
     over: bool,
     wf: f64,
     oblique: f64,
+    /// `\T`: tracking, the factor on each character's advance.
+    track: f64,
     /// `\A`: vertical alignment of text smaller than its line: 0 on the baseline (also without
     /// `\A`), 1 centred, 2 at the top ([`raise`]).
     valign: u8,
@@ -367,6 +369,7 @@ fn parse(contents: &str, base: Fmt) -> (Vec<Atom>, Vec<Fmt>) {
             wf: 1.0,
             oblique: 0.0,
             valign: 0,
+            track: 1.0,
         });
         f(&mut n);
         if fmts.len() < 100_000 {
@@ -441,6 +444,12 @@ fn parse(contents: &str, base: Fmt) -> (Vec<Atom>, Vec<Fmt>) {
             Token::Argument('c', a) => {
                 if let Ok(v) = a.trim().parse::<u32>() {
                     derive(&mut fmts, &mut cur, &|f| f.color = Some(MTextColor::Rgb(v & 0xFF_FFFF)));
+                }
+            }
+            Token::Argument('T', a) => {
+                // AutoCAD takes tracking from 0.75 to 4 times the advances.
+                if let Some(v) = num(a).filter(|v| v.is_finite() && *v > 0.0) {
+                    derive(&mut fmts, &mut cur, &|f| f.track = v.clamp(0.75, 4.0));
                 }
             }
             Token::Argument('A', a) => {
@@ -533,9 +542,40 @@ fn split_thai(word: Vec<(Seg, usize)>) -> Vec<Vec<(Seg, usize)>> {
     pieces
 }
 
+/// The characters of `text` and where each starts, in format `f` with tracking (`\T`): each
+/// character's advance times the tracking factor (measured against AutoCAD: `\T2;nn` is one
+/// advance of "n" wider than "nn"), on top of where the font sets it (spacing and kerning
+/// between two characters stay). Untracked text is one piece.
+fn tracked<'t>(text: &'t str, f: &Fmt) -> Vec<(&'t str, f64)> {
+    if f.track == 1.0 {
+        return vec![(text, 0.0)];
+    }
+    let width = |s: &str| text_width(&f.font, s, f.height, f.wf);
+    let mut chars = text.char_indices().map(|(i, c)| &text[i..i + c.len_utf8()]).peekable();
+    let mut out = Vec::new();
+    let mut x = 0.0;
+    while let Some(ch) = chars.next() {
+        out.push((ch, x));
+        let own = width(ch);
+        // Where the font sets the next character after this one: their pair's width less its own.
+        let step = chars.peek().map_or(own, |next| width(&format!("{ch}{next}")) - width(next));
+        x += step + (f.track - 1.0) * own;
+    }
+    out
+}
+
+/// The advance of text in format `f`, tracking included.
+fn text_advance(text: &str, f: &Fmt) -> f64 {
+    let natural = text_width(&f.font, text, f.height, f.wf);
+    if f.track == 1.0 {
+        return natural;
+    }
+    natural + (f.track - 1.0) * text.chars().map(|c| text_width(&f.font, c.encode_utf8(&mut [0; 4]), f.height, f.wf)).sum::<f64>()
+}
+
 fn seg_width(seg: &Seg, f: &Fmt) -> f64 {
     match seg {
-        Seg::Text(t) => text_width(&f.font, t, f.height, f.wf),
+        Seg::Text(t) => text_advance(t, f),
         Seg::Stack(top, bottom, '^') => tolerance(top, bottom, f).width,
         Seg::Stack(top, bottom, sep) => {
             let hs = f.height * STACK_SCALE;
@@ -554,10 +594,17 @@ fn seg_width(seg: &Seg, f: &Fmt) -> f64 {
 fn seg_extent(seg: &Seg, f: &Fmt, measure: &Measure) -> Option<Bounds2> {
     match seg {
         // An SHX font's extents come from its cached glyphs; nothing is shaped.
-        Seg::Text(t) if f.font.is_shx() => text_extent(&f.font, t, f.height, f.wf, f.oblique),
+        Seg::Text(t) if f.font.is_shx() => tracked(t, f)
+            .into_iter()
+            .fold(None, |acc, (ch, x)| union(acc, text_extent(&f.font, ch, f.height, f.wf, f.oblique).map(|b| shifted(b, x)))),
         Seg::Text(_) if measure.0.get() == 0 => Some(Bounds2::new(Vec2::ZERO, Vec2::new(seg_width(seg, f), f.height))),
         Seg::Text(t) => {
-            let sh = crate::shape_line(&f.font, t, f.height, f.wf, f.oblique);
+            let mut sh = Shaped::default();
+            for (ch, x) in tracked(t, f) {
+                let mut piece = crate::shape_line(&f.font, ch, f.height, f.wf, f.oblique);
+                piece.map(|p| p + Vec2::new(x, 0.0));
+                sh.extend(piece);
+            }
             let points = sh.strokes.iter().map(Vec::len).sum::<usize>() + sh.glyphs.iter().flatten().map(Vec::len).sum::<usize>();
             measure.0.set(measure.0.get().saturating_sub(points));
             crate::ink_extent(&sh)
@@ -622,6 +669,7 @@ fn same_format(a: &Fmt, b: &Fmt) -> bool {
         && a.under == b.under
         && a.over == b.over
         && a.valign == b.valign
+        && a.track == b.track
 }
 
 /// Whether spaces in formats `spaces` between a word ending in format `before` and one starting
@@ -663,10 +711,16 @@ fn line_step(h: f64, prev_h: f64, next_h: f64, next_ext: Option<Bounds2>) -> f64
 }
 
 /// How far the last line's drawing reaches below its baseline (descenders), which AutoCAD
-/// counts into the MTEXT's height for middle and bottom attachment.
-fn last_descent(ext: Option<Bounds2>) -> f64 {
-    ext.map_or(0.0, |b| (-b.min.y).max(0.0))
+/// counts into the MTEXT's height for middle and bottom attachment; an underline counts down to
+/// itself (measured: the frame of `\Lnnn\l` ends at the underline). `under` are the heights of
+/// the line's underlined segments.
+fn last_descent(ext: Option<Bounds2>, under: impl Iterator<Item = f64>) -> f64 {
+    let ink = ext.map_or(0.0, |b| (-b.min.y).max(0.0));
+    under.map(|h| h * UNDERLINE_DROP).fold(ink, f64::max)
 }
+
+/// How far below the baseline an underline runs, in the text height.
+const UNDERLINE_DROP: f64 = 0.2;
 
 /// How much room a word needs at the end of a line, as AutoCAD wraps MTEXT: the width of its
 /// extent, not of its advances. AutoCAD keeps a word on the line when the pen position where the
@@ -691,7 +745,11 @@ fn seg_shape(seg: &Seg, format: &Fmt, origin_x: f64) -> Shaped {
     };
     let width = seg_width(seg, format);
     match seg {
-        Seg::Text(text) => out.extend(put(text, height, Vec2::new(origin_x, 0.0))),
+        Seg::Text(text) => {
+            for (ch, x) in tracked(text, format) {
+                out.extend(put(ch, height, Vec2::new(origin_x + x, 0.0)));
+            }
+        }
         Seg::Stack(top, bottom, '^') => {
             let t = tolerance(top, bottom, format);
             out.extend(put(top, height, Vec2::new(origin_x, 0.0) + t.upper));
@@ -718,7 +776,8 @@ fn seg_shape(seg: &Seg, format: &Fmt, origin_x: f64) -> Shaped {
         }
     }
     if format.under {
-        out.strokes.push(vec![Vec2::new(origin_x, -height * 0.2), Vec2::new(origin_x + width, -height * 0.2)]);
+        let y = -height * UNDERLINE_DROP;
+        out.strokes.push(vec![Vec2::new(origin_x, y), Vec2::new(origin_x + width, y)]);
     }
     if format.over {
         out.strokes.push(vec![Vec2::new(origin_x, height * 1.2), Vec2::new(origin_x + width, height * 1.2)]);
@@ -933,7 +992,7 @@ pub fn layout_mtext_with(contents: &str, p: &MTextParams) -> MTextLayout {
     let width = if p.width.is_finite() && p.width > 0.0 { p.width } else { 0.0 };
     let rotation = if p.rotation.is_finite() { p.rotation } else { 0.0 };
     let oblique = if p.oblique.is_finite() { p.oblique } else { 0.0 };
-    let base = Fmt { font: p.font.clone(), height: h, color: None, under: false, over: false, wf, oblique, valign: 0 };
+    let base = Fmt { font: p.font.clone(), height: h, color: None, under: false, over: false, wf, oblique, valign: 0, track: 1.0 };
     if para::needed(contents, p) {
         return para::layout(contents, p, &base);
     }
@@ -974,7 +1033,10 @@ pub fn layout_mtext_with(contents: &str, p: &MTextParams) -> MTextLayout {
         prev_h = step_height(l.items.iter().filter_map(|it| it.seg.as_ref()), lh);
         baselines.push(y);
     }
-    let block_h = -y + last_descent(lines.last().and_then(|l| l.ext));
+    let block_h = -y
+        + lines.last().map_or(0.0, |l| {
+            last_descent(l.ext, l.items.iter().filter(|it| it.seg.is_some()).map(|it| fmt(it.fmt)).filter(|f| f.under).map(|f| f.height))
+        });
     // Without a width the block is as wide as the widest line's drawing, the span each line is
     // justified by: it then starts at, centres on or ends at the insertion point like the lines.
     let block_w = if width > 0.0 {
@@ -1061,7 +1123,7 @@ mod tests {
     /// advances and the text height.
     #[test]
     fn a_layout_measures_words_against_one_budget() {
-        let f = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
+        let f = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0, track: 1.0 };
         let word = Seg::Text("Ag".to_string());
         let measure = Measure::new();
         let drawn = seg_extent(&word, &f, &measure).expect("the word draws");
@@ -1076,7 +1138,7 @@ mod tests {
     /// also once the measuring budget has run out.
     #[test]
     fn bidi_reordering_keeps_the_measured_height_past_the_budget() {
-        let base = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
+        let base = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0, track: 1.0 };
         let (atoms, fmts) = parse("g\u{5d0}", base.clone());
         let measure = Measure::new();
         let mut lines = plain_lines(&atoms, &fmts, &base, 0.0, &measure);
@@ -1092,7 +1154,7 @@ mod tests {
     /// out stays justified by its ink, not by its advances.
     #[test]
     fn bidi_reordering_keeps_the_measured_ends_past_the_budget() {
-        let base = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
+        let base = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0, track: 1.0 };
         let (atoms, fmts) = parse("A\u{200f}", base.clone());
         let measure = Measure::new();
         let mut lines = plain_lines(&atoms, &fmts, &base, 0.0, &measure);
@@ -1212,7 +1274,8 @@ mod tests {
 
     /// The width factor of the last format `parse` derived.
     fn last_wf(contents: &str, base_wf: f64) -> f64 {
-        let base = Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf: base_wf, oblique: 0.0, valign: 0 };
+        let base =
+            Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf: base_wf, oblique: 0.0, valign: 0, track: 1.0 };
         parse(contents, base).1.last().map_or(f64::NAN, |f| f.wf)
     }
 
@@ -1353,7 +1416,7 @@ mod tests {
     /// wide as its drawing plus a "0"'s right side bearing.
     #[test]
     fn tolerance_values_stand_on_the_baseline_at_full_height() {
-        let f = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
+        let f = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0, track: 1.0 };
         let t = tolerance("+0.1", "-0.1", &f);
         let lower = text_extent(&f.font, "-0.1", 10.0, 1.0, 0.0).expect("draws");
         let upper = text_extent(&f.font, "+0.1", 10.0, 1.0, 0.0).expect("draws");
@@ -1412,11 +1475,41 @@ mod tests {
     /// Under `\A2;` a tolerance lower than its line hangs from the line's height.
     #[test]
     fn a_top_aligned_tolerance_hangs_from_the_line() {
-        let f = Fmt { font: TextFont::Stroke, height: 0.5, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 2 };
+        let f = Fmt { font: TextFont::Stroke, height: 0.5, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 2, track: 1.0 };
         let top = tolerance("1", "2", &f).extent.expect("draws").max.y;
         let base = ys_of(&lay("N{\\H3x;}{\\C1;\\H0.5x;\\S1^2;}", 0.0), 1);
         let hung = ys_of(&lay("N{\\H3x;}{\\C1;\\A2;\\H0.5x;\\S1^2;}", 0.0), 1);
         assert!((hung.0 - base.0 - (3.0 - top)).abs() < 1e-9, "{hung:?} {base:?} {top}");
+    }
+
+    /// `\T` multiplies each character's advance, as AutoCAD tracks text: "nn" at `\T2;` is one
+    /// advance of "n" wider, and the tracking clamps to AutoCAD's 0.75 to 4.
+    #[test]
+    fn tracking_multiplies_each_advance() {
+        let ink = |s: &str| {
+            let xs: Vec<f64> = lay(s, 0.0).strokes.iter().flatten().map(|p| p.x).collect();
+            xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min)
+        };
+        let n = crate::line_width("n", 1.0, 1.0);
+        assert!((ink("\\T2;nn") - ink("nn") - n).abs() < 1e-9);
+        assert!((ink("\\T1.1;nnn") - ink("nnn") - 0.2 * n).abs() < 1e-9);
+        assert!((ink("nn\\T2;nn") - ink("nn{\\C1;nn}") - n).abs() < 1e-9, "only the tracked characters");
+        assert!((ink("\\T9;nn") - ink("\\T4;nn")).abs() < 1e-9);
+    }
+
+    /// The frame of an underlined last line ends at its underline (measured with bottom
+    /// attachment: the underline runs along the insertion point).
+    #[test]
+    fn an_underline_counts_into_the_frame() {
+        let bottom = |s: &str| layout_mtext(s, Vec2::ZERO, 1.0, 0.0, 7, 0.0, 1.0);
+        let l = bottom("\\Lnnn\\l");
+        let under = l.strokes.iter().find(|s| s.len() == 2 && (s[0].y - s[1].y).abs() < 1e-12).expect("underline");
+        assert!(under[0].y.abs() < 1e-9, "{under:?}");
+        assert!(l.bounds.min.y.abs() < 1e-9);
+        // A descender reaching deeper than the underline still sets the bottom.
+        let g = bottom("\\Lg\\l");
+        let low = g.strokes.iter().flatten().map(|p| p.y).fold(f64::MAX, f64::min);
+        assert!(low.abs() < 1e-9 && g.bounds.min.y.abs() < 1e-9, "{low}");
     }
 
     #[test]
@@ -1528,7 +1621,8 @@ mod tests {
         // as wide as the word laid out in one piece (up to kerning).
         let pieces = split_thai(vec![(Seg::Text(text.to_string()), 0)]);
         if one.pieces.iter().any(|p| !p.shaped.glyphs.is_empty()) {
-            let base = Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
+            let base =
+                Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0, track: 1.0 };
             let sum: f64 = pieces.iter().flatten().map(|(seg, _)| seg_width(seg, &base)).sum();
             assert!((sum - wide).abs() < 0.01 * wide, "{sum} {wide}");
         }

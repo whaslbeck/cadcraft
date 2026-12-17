@@ -787,7 +787,8 @@ pub(super) fn layout(contents: &str, params: &MTextParams, base: &Fmt) -> MTextL
         first_in_col = false;
         placed.push((column, -current_y));
         if let Some(bottom) = col_bottom.get_mut(column) {
-            *bottom = current_y + super::last_descent(line.ext);
+            let under = line.items.iter().map(|it| fmt(it.fmt)).filter(|f| f.under).map(|f| f.height);
+            *bottom = current_y + super::last_descent(line.ext, under);
         }
         if line.para_end {
             current_y += paragraphs.props(line.para).after * height;
