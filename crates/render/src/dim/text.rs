@@ -65,10 +65,11 @@ pub(super) fn inspected(value: String, d: &Dimension) -> String {
     }
 }
 
-/// `\H` code for stacked tolerance parts (DIMTFAC relative to the 70% stack scale).
+/// `\H` code for stacked tolerance parts: DIMTFAC, as AutoCAD writes it (a tolerance stack draws
+/// its values at the current height).
 fn tol_height_code(st: &DimStyle) -> String {
     let f = if st.tol_scale.is_finite() && st.tol_scale > 0.0 { st.tol_scale } else { 1.0 };
-    format!("{}x", format_decimal(f / 0.7, 4, 8, "."))
+    format!("{}x", format_decimal(f, 4, 8, "."))
 }
 
 /// Apply measurement placeholders or append a dimension suffix, bounding the resulting UTF-8 text.

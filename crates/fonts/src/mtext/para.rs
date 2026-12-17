@@ -759,7 +759,7 @@ pub(super) fn layout(contents: &str, params: &MTextParams, base: &Fmt) -> MTextL
     let mut prev_h = height;
     for line in &lines {
         let pp = paragraphs.props(line.para);
-        let line_height = if line.max_h > 0.0 { line.max_h } else { height };
+        let line_height = super::line_height(line.max_h, height);
         let new_para = prev_para != Some(line.para);
         let before = if new_para && prev_para.is_some() { pp.before * height } else { 0.0 };
         let (exact, factor, at_least) = match pp.line_spacing {
@@ -794,7 +794,7 @@ pub(super) fn layout(contents: &str, params: &MTextParams, base: &Fmt) -> MTextL
             force = paragraphs.column_break(line.para);
         }
         prev_para = Some(line.para);
-        prev_h = line_height;
+        prev_h = super::step_height(line.items.iter().map(|it| &it.seg), line_height);
     }
     let n_cols = match cols {
         Some(spec) if !spec.dynamic => max_cols,
@@ -857,7 +857,8 @@ pub(super) fn layout(contents: &str, params: &MTextParams, base: &Fmt) -> MTextL
                 out.truncated = true;
                 continue;
             }
-            let off = Vec2::new(col_x + shift + per_gap * item.gap as f64, top + base_y);
+            let lift = super::raise(&item.seg, fm, super::line_height(line.max_h, height));
+            let off = Vec2::new(col_x + shift + per_gap * item.gap as f64, top + base_y + lift);
             sh.map(|point| xf(point + off));
             match out.pieces.last_mut() {
                 Some(pc) if pc.color == fm.color => pc.shaped.extend(sh),

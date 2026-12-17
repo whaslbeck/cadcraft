@@ -286,9 +286,10 @@ fn tolerance_justification_angular_zeros_and_arc_symbol() {
     linear(&mut s, 10.0);
     let (_, bottom) = last_dim(&s);
     assert!(bottom.mtext.contains("\\A0;"), "{}", bottom.mtext);
-    // Bottom alignment: the lower tolerance sits on the baseline, higher than when centred.
+    // A tolerance taller than its line stands on the baseline whether aligned to the middle or the
+    // bottom, as AutoCAD places it (measured: `\A0;`, `\A1;` and no code alike).
     let low = |g: &DimGeometry| g.text.iter().flatten().map(|p| p.y).fold(f64::INFINITY, f64::min);
-    assert!(low(&bottom) > low(&middle) + 1e-6);
+    assert!((low(&bottom) - low(&middle)).abs() < 1e-9);
 
     // DIMAZIN 2 drops trailing zeros of angles.
     let mut s = Session::new();

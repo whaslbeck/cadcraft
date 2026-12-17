@@ -166,7 +166,8 @@ struct Fmt {
     over: bool,
     wf: f64,
     oblique: f64,
-    /// `\A`: vertical alignment of tolerance stacks (`^`) on the line: 0 bottom, 1 centre, 2 top.
+    /// `\A`: vertical alignment of text smaller than its line: 0 on the baseline (also without
+    /// `\A`), 1 centred, 2 at the top ([`raise`]).
     valign: u8,
 }
 
@@ -191,6 +192,88 @@ enum Atom {
 const MAX_ATOMS: usize = 200_000;
 /// Scale of stacked text relative to the surrounding text.
 const STACK_SCALE: f64 = 0.7;
+
+/// The gap between the two values of a tolerance, in its text height (measured against AutoCAD).
+const TOLERANCE_GAP: f64 = 0.335;
+
+/// Where AutoCAD puts the two values of a tolerance (`\S+0.1^-0.1;`), at the current text
+/// height (no stack scale of its own: AutoCAD Mechanical writes the smaller size as `\H0.7x;`).
+/// Each value's drawing starts at the pen, leading spaces and side bearing dropped; the lower one
+/// stands on the baseline, the upper one's baseline is the lower one's drawing height plus a gap
+/// above it. The tolerance is as wide as its wider value's advance from where its drawing starts.
+struct Tolerance {
+    /// Origin of the upper and of the lower value, from the pen on the baseline.
+    upper: Vec2,
+    lower: Vec2,
+    width: f64,
+    extent: Option<Bounds2>,
+}
+
+fn tolerance(top: &str, bottom: &str, f: &Fmt) -> Tolerance {
+    let h = f.height;
+    // The space after `^` belongs to the code (`\S+0.1^ -0.1;`); further spaces are text.
+    let bottom = bottom.strip_prefix(' ').unwrap_or(bottom);
+    let ext = |s: &str| if s.trim().is_empty() { None } else { text_extent(&f.font, s, h, f.wf, f.oblique) };
+    let (et, eb) = (ext(top), ext(bottom));
+    // A value's drawing starts at the pen; one starting with spaces counts them from the pen, as
+    // a line does.
+    let origin = |s: &str, e: Option<Bounds2>| if s.starts_with(' ') { 0.0 } else { -e.map_or(0.0, |b| b.min.x) };
+    let lower = Vec2::new(origin(bottom, eb), 0.0);
+    let rise = eb.map_or(0.0, |b| b.height()) + TOLERANCE_GAP * h;
+    let upper = Vec2::new(origin(top, et), rise);
+    // AutoCAD counts the upper value as tall as its drawing, from its baseline up: a descender
+    // raises the top of the line, a glyph starting above the baseline (isocp) reaches past it.
+    let boxed = et.map(|b| Bounds2::new(b.min, Vec2::new(b.max.x, b.height())));
+    let extent = union(boxed.map(|b| shifted_by(b, upper)), eb.map(|b| shifted_by(b, lower)));
+    // After its drawing AutoCAD leaves the side bearing a "0" of the font has at this height,
+    // whatever the values end with (measured with isocp, romans and txt).
+    let after = text_extent(&f.font, "0", h, f.wf, 0.0).map_or(0.0, |b| text_width(&f.font, "0", h, f.wf) - b.max.x);
+    let width = extent.map_or(0.0, |b| b.max.x.max(0.0) + after);
+    Tolerance { upper, lower, width, extent }
+}
+
+/// The height of a line for stepping to the next one: its largest text height, or none after a
+/// tolerance, from which AutoCAD steps by the MTEXT's own height only (measured: 16.7 instead of
+/// 20.8 at height 12.5, with the tolerance at 1x and 0.7x).
+fn step_height<'a>(mut segs: impl Iterator<Item = &'a Seg>, line_h: f64) -> f64 {
+    if segs.any(|s| matches!(s, Seg::Stack(_, _, '^'))) { 0.0 } else { line_h }
+}
+
+/// The largest text height of a line, `h` for a line without text.
+fn line_height(max_h: f64, h: f64) -> f64 {
+    if max_h > 0.0 { max_h } else { h }
+}
+
+/// How far AutoCAD lifts a segment off the baseline of a line whose largest text height is
+/// `line_h` (measured against AutoCAD): text smaller than the line by `\A1;` half the difference
+/// in height, by `\A2;` all of it, so that it centres on or hangs from the line's height. Under
+/// `\A2;` a tolerance lower than the line hangs from it too, and drops by twice the gap its lower
+/// value's drawing leaves above the baseline (isocp starts its glyphs above the baseline; most
+/// fonts don't).
+fn raise(seg: &Seg, f: &Fmt, line_h: f64) -> f64 {
+    match seg {
+        Seg::Text(_) => {
+            let room = (line_h - f.height).max(0.0);
+            match f.valign {
+                1 => room / 2.0,
+                2 => room,
+                _ => 0.0,
+            }
+        }
+        Seg::Stack(top, bottom, '^') if f.valign == 2 => {
+            let t = tolerance(top, bottom, f);
+            let room = t.extent.map_or(0.0, |b| (line_h - b.max.y).max(0.0));
+            let bottom = bottom.strip_prefix(' ').unwrap_or(bottom);
+            let start = if bottom.trim().is_empty() { None } else { text_extent(&f.font, bottom, f.height, f.wf, f.oblique) };
+            room - 2.0 * start.map_or(0.0, |b| b.min.y.max(0.0))
+        }
+        Seg::Stack(..) => 0.0,
+    }
+}
+
+fn shifted_by(b: Bounds2, by: Vec2) -> Bounds2 {
+    Bounds2::new(b.min + by, b.max + by)
+}
 
 // Shared DXF escape handling and parameterized-command classification.
 pub(crate) use craft_dxf::mtext::unescape_codes;
@@ -283,7 +366,7 @@ fn parse(contents: &str, base: Fmt) -> (Vec<Atom>, Vec<Fmt>) {
             over: false,
             wf: 1.0,
             oblique: 0.0,
-            valign: 1,
+            valign: 0,
         });
         f(&mut n);
         if fmts.len() < 100_000 {
@@ -324,6 +407,13 @@ fn parse(contents: &str, base: Fmt) -> (Vec<Atom>, Vec<Fmt>) {
                     // Relative heights compound; keep the result within 1e-3..1e3 times the
                     // MTEXT's own height, never infinite.
                     derive(&mut fmts, &mut cur, &|f| f.height = if rel { (f.height * v).min(h_max).max(h_min) } else { v });
+                    // The height counts for the line even if nothing is written in it (measured:
+                    // AutoCAD Mechanical's `{\H1.5x;}{\A2;\H0.71x;+0.1}` hangs the deviation from
+                    // a line 1.5 times as high): mark it with an empty segment, which the text
+                    // that follows in this format fills.
+                    if !matches!(word.last(), Some((Seg::Text(t), f)) if t.is_empty() && *f == cur) {
+                        word.push((Seg::Text(String::new()), cur));
+                    }
                 }
             }
             Token::Argument('W', a) => {
@@ -446,13 +536,13 @@ fn split_thai(word: Vec<(Seg, usize)>) -> Vec<Vec<(Seg, usize)>> {
 fn seg_width(seg: &Seg, f: &Fmt) -> f64 {
     match seg {
         Seg::Text(t) => text_width(&f.font, t, f.height, f.wf),
+        Seg::Stack(top, bottom, '^') => tolerance(top, bottom, f).width,
         Seg::Stack(top, bottom, sep) => {
             let hs = f.height * STACK_SCALE;
             let wt = text_width(&f.font, top, hs, f.wf);
             let wb = text_width(&f.font, bottom, hs, f.wf);
             match sep {
                 '#' => wt + wb + f.height * 0.5,
-                '^' => wt.max(wb),
                 _ => wt.max(wb) + f.height * 0.2,
             }
         }
@@ -472,6 +562,7 @@ fn seg_extent(seg: &Seg, f: &Fmt, measure: &Measure) -> Option<Bounds2> {
             measure.0.set(measure.0.get().saturating_sub(points));
             crate::ink_extent(&sh)
         }
+        Seg::Stack(top, bottom, '^') => tolerance(top, bottom, f).extent,
         Seg::Stack(..) => {
             let k = f.oblique.tan();
             let k = if k.is_finite() { k } else { 0.0 };
@@ -601,6 +692,11 @@ fn seg_shape(seg: &Seg, format: &Fmt, origin_x: f64) -> Shaped {
     let width = seg_width(seg, format);
     match seg {
         Seg::Text(text) => out.extend(put(text, height, Vec2::new(origin_x, 0.0))),
+        Seg::Stack(top, bottom, '^') => {
+            let t = tolerance(top, bottom, format);
+            out.extend(put(top, height, Vec2::new(origin_x, 0.0) + t.upper));
+            out.extend(put(bottom, height, Vec2::new(origin_x, 0.0) + t.lower));
+        }
         Seg::Stack(top, bottom, sep) => {
             let hs = height * STACK_SCALE;
             let wt = text_width(&format.font, top, hs, format.wf);
@@ -611,17 +707,6 @@ fn seg_shape(seg: &Seg, format: &Fmt, origin_x: f64) -> Shaped {
                     let sx = origin_x + wt + height * 0.1;
                     out.extend(put(bottom, hs, Vec2::new(sx + height * 0.4, -height * 0.05)));
                     out.strokes.push(vec![Vec2::new(sx, -height * 0.1), Vec2::new(sx + height * 0.3, height * 1.1)]);
-                }
-                '^' => {
-                    // Tolerances: centred on the line, or the lower value on the baseline (\A0) or
-                    // the upper value level with the text (\A2).
-                    let (yt, yb) = match format.valign {
-                        0 => (hs + height * 0.1, 0.0),
-                        2 => (0.0, -hs - height * 0.1),
-                        _ => (height * 0.55, height * 0.45 - hs),
-                    };
-                    out.extend(put(top, hs, Vec2::new(origin_x, yt)));
-                    out.extend(put(bottom, hs, Vec2::new(origin_x, yb)));
                 }
                 _ => {
                     let bar = height * 0.45;
@@ -848,7 +933,7 @@ pub fn layout_mtext_with(contents: &str, p: &MTextParams) -> MTextLayout {
     let width = if p.width.is_finite() && p.width > 0.0 { p.width } else { 0.0 };
     let rotation = if p.rotation.is_finite() { p.rotation } else { 0.0 };
     let oblique = if p.oblique.is_finite() { p.oblique } else { 0.0 };
-    let base = Fmt { font: p.font.clone(), height: h, color: None, under: false, over: false, wf, oblique, valign: 1 };
+    let base = Fmt { font: p.font.clone(), height: h, color: None, under: false, over: false, wf, oblique, valign: 0 };
     if para::needed(contents, p) {
         return para::layout(contents, p, &base);
     }
@@ -878,7 +963,7 @@ pub fn layout_mtext_with(contents: &str, p: &MTextParams) -> MTextLayout {
     let mut y = 0.0;
     let mut prev_h = h;
     for (i, l) in lines.iter().enumerate() {
-        let lh = if l.max_h > 0.0 { l.max_h } else { h };
+        let lh = line_height(l.max_h, h);
         y -= if i == 0 {
             first_drop(lh, l.ext)
         } else if p.line_spacing_exact {
@@ -886,7 +971,7 @@ pub fn layout_mtext_with(contents: &str, p: &MTextParams) -> MTextLayout {
         } else {
             line_step(h, prev_h, lh, l.ext) * ls
         };
-        prev_h = lh;
+        prev_h = step_height(l.items.iter().filter_map(|it| it.seg.as_ref()), lh);
         baselines.push(y);
     }
     let block_h = -y + last_descent(lines.last().and_then(|l| l.ext));
@@ -935,7 +1020,7 @@ pub fn layout_mtext_with(contents: &str, p: &MTextParams) -> MTextLayout {
                 out.truncated = true;
                 continue;
             }
-            let off = Vec2::new(x0, top + base_y);
+            let off = Vec2::new(x0, top + base_y + raise(sg, fm, line_height(l.max_h, h)));
             sh.map(|q| xf(q + off));
             match out.pieces.last_mut() {
                 Some(pc) if pc.color == fm.color => pc.shaped.extend(sh),
@@ -976,7 +1061,7 @@ mod tests {
     /// advances and the text height.
     #[test]
     fn a_layout_measures_words_against_one_budget() {
-        let f = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 1 };
+        let f = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
         let word = Seg::Text("Ag".to_string());
         let measure = Measure::new();
         let drawn = seg_extent(&word, &f, &measure).expect("the word draws");
@@ -991,7 +1076,7 @@ mod tests {
     /// also once the measuring budget has run out.
     #[test]
     fn bidi_reordering_keeps_the_measured_height_past_the_budget() {
-        let base = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 1 };
+        let base = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
         let (atoms, fmts) = parse("g\u{5d0}", base.clone());
         let measure = Measure::new();
         let mut lines = plain_lines(&atoms, &fmts, &base, 0.0, &measure);
@@ -1007,7 +1092,7 @@ mod tests {
     /// out stays justified by its ink, not by its advances.
     #[test]
     fn bidi_reordering_keeps_the_measured_ends_past_the_budget() {
-        let base = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 1 };
+        let base = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
         let (atoms, fmts) = parse("A\u{200f}", base.clone());
         let measure = Measure::new();
         let mut lines = plain_lines(&atoms, &fmts, &base, 0.0, &measure);
@@ -1127,7 +1212,7 @@ mod tests {
 
     /// The width factor of the last format `parse` derived.
     fn last_wf(contents: &str, base_wf: f64) -> f64 {
-        let base = Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf: base_wf, oblique: 0.0, valign: 1 };
+        let base = Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf: base_wf, oblique: 0.0, valign: 0 };
         parse(contents, base).1.last().map_or(f64::NAN, |f| f.wf)
     }
 
@@ -1250,6 +1335,90 @@ mod tests {
         assert!(l.bounds.width() < crate::line_width("12", 1.0, 1.0));
     }
 
+    /// The y range of the geometry of colour run `color` (ACI).
+    fn ys_of(l: &MTextLayout, color: u16) -> (f64, f64) {
+        let ys: Vec<f64> = l
+            .pieces
+            .iter()
+            .filter(|p| p.color == Some(MTextColor::Aci(color)))
+            .flat_map(|p| p.shaped.strokes.iter().flatten().map(|q| q.y))
+            .collect();
+        assert!(!ys.is_empty(), "colour {color} draws");
+        (ys.iter().copied().fold(f64::MAX, f64::min), ys.iter().copied().fold(f64::MIN, f64::max))
+    }
+
+    /// A tolerance (`^`) as AutoCAD sets it: both values at the current height, the lower one on
+    /// the baseline, the upper one its drawing's height plus a third of the height above it, the
+    /// top of the line as high as the upper value's baseline plus its drawing's height, and as
+    /// wide as its drawing plus a "0"'s right side bearing.
+    #[test]
+    fn tolerance_values_stand_on_the_baseline_at_full_height() {
+        let f = Fmt { font: TextFont::Stroke, height: 10.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
+        let t = tolerance("+0.1", "-0.1", &f);
+        let lower = text_extent(&f.font, "-0.1", 10.0, 1.0, 0.0).expect("draws");
+        let upper = text_extent(&f.font, "+0.1", 10.0, 1.0, 0.0).expect("draws");
+        assert!((t.lower.y).abs() < 1e-12 && (t.lower.x + lower.min.x).abs() < 1e-12, "{:?}", t.lower);
+        assert!((t.upper.y - (lower.height() + TOLERANCE_GAP * 10.0)).abs() < 1e-9, "{:?}", t.upper);
+        let e = t.extent.expect("draws");
+        assert!((e.max.y - (t.upper.y + upper.height())).abs() < 1e-9);
+        let zero = text_extent(&f.font, "0", 10.0, 1.0, 0.0).expect("draws");
+        let after = text_width(&f.font, "0", 10.0, 1.0) - zero.max.x;
+        assert!((t.width - (e.max.x + after)).abs() < 1e-9);
+        // The space after `^` belongs to the code; a value starting with a space counts it.
+        assert_eq!(tolerance("+0.1", " 0", &f).lower.x, -text_extent(&f.font, "0", 10.0, 1.0, 0.0).expect("draws").min.x);
+        assert_eq!(tolerance(" 0", "-0.1", &f).upper.x, 0.0);
+    }
+
+    /// The line after a tolerance steps down by the text height and the next line's drop only.
+    #[test]
+    fn the_line_after_a_tolerance_steps_by_the_text_height() {
+        let step = |s: &str| {
+            let l = lay(s, 0.0);
+            let first = ys_of(&l, 1).0;
+            let second = ys_of(&l, 2).0;
+            first - second
+        };
+        let plain = step("{\\C1;N}\\P{\\C2;N}");
+        let after = step("{\\C1;N\\S1^2;}\\P{\\C2;N}");
+        assert!((plain - after - 1.0 / 3.0).abs() < 1e-9, "{plain} {after}");
+    }
+
+    /// `\A1;` centres smaller text on the line's height and `\A2;` hangs it from the top, as
+    /// AutoCAD does; without `\A` (or `\A0;`) it stands on the baseline.
+    #[test]
+    fn vertical_alignment_lifts_smaller_text() {
+        let low = ys_of(&lay("N{\\C1;\\H0.5x;n}", 0.0), 1);
+        for (code, lift) in [("\\A0;", 0.0), ("\\A1;", 0.25), ("\\A2;", 0.5)] {
+            let got = ys_of(&lay(&format!("N{{\\C1;{code}\\H0.5x;n}}"), 0.0), 1);
+            assert!((got.0 - low.0 - lift).abs() < 1e-9, "{code}: {got:?} {low:?}");
+        }
+        // Text larger than the line's other text has no room to move.
+        let big = ys_of(&lay("N{\\C1;\\H2x;n}", 0.0), 1);
+        assert_eq!(big, ys_of(&lay("N{\\C1;\\A2;\\H2x;n}", 0.0), 1));
+    }
+
+    /// A height set in an empty group counts for the line (AutoCAD Mechanical writes
+    /// `{\H1.5x;}{\A2;\H0.71x;+0.1}` to hang a deviation from a taller line).
+    #[test]
+    fn an_empty_height_group_counts_for_the_line() {
+        let plain = ys_of(&lay("{\\C1;N}", 0.0), 1);
+        let tall = ys_of(&lay("{\\C1;N}{\\H1.5x;}", 0.0), 1);
+        assert!((plain.0 - tall.0 - 0.5).abs() < 1e-9, "{plain:?} {tall:?}");
+        let hung = ys_of(&lay("N{\\H1.5x;}{\\C1;\\A2;\\H0.5x;n}", 0.0), 1);
+        let n = ys_of(&lay("N{\\H1.5x;}{\\C1;\\H0.5x;n}", 0.0), 1);
+        assert!((hung.0 - n.0 - 1.0).abs() < 1e-9, "{hung:?} {n:?}");
+    }
+
+    /// Under `\A2;` a tolerance lower than its line hangs from the line's height.
+    #[test]
+    fn a_top_aligned_tolerance_hangs_from_the_line() {
+        let f = Fmt { font: TextFont::Stroke, height: 0.5, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 2 };
+        let top = tolerance("1", "2", &f).extent.expect("draws").max.y;
+        let base = ys_of(&lay("N{\\H3x;}{\\C1;\\H0.5x;\\S1^2;}", 0.0), 1);
+        let hung = ys_of(&lay("N{\\H3x;}{\\C1;\\A2;\\H0.5x;\\S1^2;}", 0.0), 1);
+        assert!((hung.0 - base.0 - (3.0 - top)).abs() < 1e-9, "{hung:?} {base:?} {top}");
+    }
+
     #[test]
     fn wrap_respects_runs_and_width() {
         let l = lay("alpha {\\H2x;beta} gamma delta", 6.0);
@@ -1359,7 +1528,7 @@ mod tests {
         // as wide as the word laid out in one piece (up to kerning).
         let pieces = split_thai(vec![(Seg::Text(text.to_string()), 0)]);
         if one.pieces.iter().any(|p| !p.shaped.glyphs.is_empty()) {
-            let base = Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 1 };
+            let base = Fmt { font: TextFont::Stroke, height: 1.0, color: None, under: false, over: false, wf: 1.0, oblique: 0.0, valign: 0 };
             let sum: f64 = pieces.iter().flatten().map(|(seg, _)| seg_width(seg, &base)).sum();
             assert!((sum - wide).abs() < 0.01 * wide, "{sum} {wide}");
         }
